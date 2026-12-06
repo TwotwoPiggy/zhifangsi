@@ -3,6 +3,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
 import {
+  resolveCanonicalGitRoot,
   resolveStoragePaths,
   saveGlobalConfig,
   loadGlobalConfig,
@@ -246,5 +247,45 @@ title: 支付回调清结算流水线
     fs.unlinkSync(path.join(repoA, '.zhifangsi.json'))
     unsetRepoOverride(repoA)
     expect(resolveStoragePaths(repoA).source).toBe('global-centralized')
+  })
+
+  it('resolves canonical main repo for Git worktrees in centralized vault and repoOverrides modes', () => {
+    saveGlobalConfig({ storageMode: 'centralized', vaultDir })
+    initWikiProject(repoA)
+
+    // Simulate a Git worktree under an isolated SuperAgent work directory
+    const gitWorktreeMetaDir = path.join(repoA, '.git', 'worktrees', 'fix-auth-tkt123')
+    fs.mkdirSync(gitWorktreeMetaDir, { recursive: true })
+    fs.writeFileSync(path.join(gitWorktreeMetaDir, 'commondir'), '../..\n', 'utf-8')
+
+    const worktreeDir = path.join(tmpRoot, 'superagent-state', 'work', 'fix-auth-tkt123')
+    fs.mkdirSync(path.join(worktreeDir, 'src', 'core'), { recursive: true })
+    fs.writeFileSync(path.join(worktreeDir, '.git'), `gitdir: ${gitWorktreeMetaDir}\n`, 'utf-8')
+
+    expect(resolveCanonicalGitRoot(worktreeDir)).toBe(path.resolve(repoA))
+
+    const resolvedFromWorktree = resolveStoragePaths(worktreeDir)
+    const resolvedFromMain = resolveStoragePaths(repoA)
+    expect(resolvedFromWorktree.repoRoot).toBe(path.resolve(worktreeDir))
+    expect(resolvedFromWorktree.canonicalRepoRoot).toBe(path.resolve(repoA))
+    expect(resolvedFromWorktree.slug).toBe('payment-service')
+    expect(resolvedFromWorktree.wikiDir).toBe(resolvedFromMain.wikiDir)
+
+    // Global repoOverride on main repo should also apply inside worktree
+    const overrideWiki = path.join(tmpRoot, 'main-override-wiki')
+    setRepoOverride(repoA, overrideWiki)
+    const resolvedOverride = resolveStoragePaths(worktreeDir)
+    expect(resolvedOverride.source).toBe('global-override')
+    expect(resolvedOverride.wikiDir).toBe(overrideWiki)
+  })
+
+  it('falls back safely when .git file is malformed or points to a non-existent path', () => {
+    const brokenWorktree = path.join(tmpRoot, 'broken-wt')
+    fs.mkdirSync(brokenWorktree, { recursive: true })
+    fs.writeFileSync(path.join(brokenWorktree, '.git'), 'gitdir: /non-existent/path/.git/worktrees/x\n', 'utf-8')
+
+    expect(resolveCanonicalGitRoot(brokenWorktree)).toBe(path.resolve(brokenWorktree))
+    const resolved = resolveStoragePaths(brokenWorktree)
+    expect(resolved.canonicalRepoRoot).toBe(path.resolve(brokenWorktree))
   })
 })

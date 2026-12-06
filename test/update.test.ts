@@ -636,7 +636,7 @@ describe('zhifangsi update & multi-host install manifest', () => {
       cwd: wsAll,
       skipBuild: true,
     })
-    expect(allRes.installedRuntimes.sort()).toEqual(['antigravity', 'copilot'])
+    expect(allRes.installedRuntimes.sort()).toEqual(['antigravity', 'copilot', 'dsh', 'superagent'])
     expect(fs.existsSync(path.join(wsAll, '.vscode', 'mcp.json'))).toBe(true)
     expect(fs.existsSync(path.join(wsAll, '.github', 'skills', 'zhifangsi'))).toBe(false)
   })

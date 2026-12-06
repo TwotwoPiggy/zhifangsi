@@ -97,7 +97,74 @@ export async function resolveDefaultTargetDir(
   return process.cwd()
 }
 
-export function createZhifangsiMcpServer(bridge = new LLMWikiBridge()) {
+export type ZhifangsiMcpRole = 'all' | 'router' | 'worker' | 'readonly'
+
+export const VALID_MCP_ROLES: readonly ZhifangsiMcpRole[] = ['all', 'router', 'worker', 'readonly']
+
+export interface ZhifangsiMcpServerOptions {
+  role?: ZhifangsiMcpRole
+}
+
+const ROUTER_ROLE_TOOLS = new Set([
+  'zhifangsi_repos',
+  'zhifangsi_impact',
+  'zhifangsi_search',
+  'zhifangsi_map',
+  'zhifangsi_bridge_status',
+])
+
+const WORKER_ROLE_TOOLS = new Set([
+  'zhifangsi_map',
+  'zhifangsi_module_info',
+  'zhifangsi_workflow_trace',
+  'zhifangsi_search',
+  'zhifangsi_check_invariants',
+  'zhifangsi_skeleton',
+  'zhifangsi_impact',
+  'zhifangsi_bridge_status',
+])
+
+const READONLY_EXCLUDED_TOOLS = new Set(['zhifangsi_init', 'zhifangsi_bootstrap'])
+
+export function parseMcpRole(raw?: string | null): ZhifangsiMcpRole {
+  const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (normalized === 'router' || normalized === 'worker' || normalized === 'readonly' || normalized === 'all') {
+    return normalized
+  }
+  return 'all'
+}
+
+export function parseMcpRoleFromArgv(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env
+): ZhifangsiMcpRole {
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]
+    if (token === '--role' && argv[i + 1]) {
+      return parseMcpRole(argv[i + 1])
+    }
+    if (token.startsWith('--role=')) {
+      return parseMcpRole(token.slice('--role='.length))
+    }
+  }
+  return parseMcpRole(env.ZHIFANGSI_MCP_ROLE)
+}
+
+export function isToolAllowedForRole(toolName: string, role: ZhifangsiMcpRole): boolean {
+  if (role === 'all') return true
+  if (role === 'router') return ROUTER_ROLE_TOOLS.has(toolName)
+  if (role === 'worker') return WORKER_ROLE_TOOLS.has(toolName)
+  if (role === 'readonly') return !READONLY_EXCLUDED_TOOLS.has(toolName)
+  return true
+}
+
+export function createZhifangsiMcpServer(
+  bridge = new LLMWikiBridge(),
+  options: ZhifangsiMcpServerOptions = {}
+) {
+  const role: ZhifangsiMcpRole = parseMcpRole(options.role)
+  const isReadOnlyRole = role === 'router' || role === 'readonly'
+
   const server = new Server(
     {
       name: 'zhifangsi',
@@ -111,8 +178,7 @@ export function createZhifangsiMcpServer(bridge = new LLMWikiBridge()) {
   )
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return {
-      tools: [
+    const allTools = [
         {
           name: 'zhifangsi_map',
           description:
@@ -368,12 +434,48 @@ export function createZhifangsiMcpServer(bridge = new LLMWikiBridge()) {
             },
           },
         },
-      ],
-    }
+      ]
+
+    const tools = allTools
+      .filter((t) => isToolAllowedForRole(t.name, role))
+      .map((t) => {
+        if (isReadOnlyRole && t.name === 'zhifangsi_map') {
+          const props = { ...(t.inputSchema.properties as Record<string, unknown>) }
+          delete props.output_file
+          return {
+            ...t,
+            inputSchema: {
+              ...t.inputSchema,
+              properties: props,
+            },
+          }
+        }
+        return t
+      })
+
+    return { tools }
   })
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args = {} } = request.params
+
+    if (!isToolAllowedForRole(name, role)) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `当前 MCP 角色 (${role}) 不允许调用工具 \`${name}\`。`,
+          },
+        ],
+        structuredContent: {
+          error: 'tool_not_allowed_for_role',
+          tool: name,
+          role,
+        },
+      }
+    }
+
     const skipWorkspaceResolve = name === 'zhifangsi_bridge_status' || name === 'zhifangsi_repos'
     const targetDir = skipWorkspaceResolve
       ? process.cwd()
@@ -383,10 +485,27 @@ export function createZhifangsiMcpServer(bridge = new LLMWikiBridge()) {
 
     switch (name) {
       case 'zhifangsi_map': {
+        if (isReadOnlyRole && args.output_file) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: `当前只读/路由角色 (${role}) 禁止通过 output_file 写入磁盘文件。`,
+              },
+            ],
+            structuredContent: {
+              error: 'write_not_allowed_for_role',
+              tool: name,
+              role,
+            },
+          }
+        }
         const bridgeOnline = await bridge.isAvailable()
         const graph = buildWorkspaceGraph(targetDir)
+        const analysis = graph.analyze()
         const text = formatZhifangsiMap(targetDir, graph, bridgeOnline, { wikiDir: storage.wikiDir })
-        if (fs.existsSync(storage.wikiDir)) {
+        if (!isReadOnlyRole && fs.existsSync(storage.wikiDir)) {
           upsertRepoRegistry(storage)
         }
         const outputFile = args.output_file ? path.resolve(targetDir, String(args.output_file)) : null
@@ -398,6 +517,18 @@ export function createZhifangsiMcpServer(bridge = new LLMWikiBridge()) {
             { type: 'text', text },
             ...(outputFile ? [{ type: 'text', text: `✔ 战略舆图已持久化写入: \`${outputFile}\`` }] : []),
           ],
+          structuredContent: {
+            repoRoot: storage.repoRoot,
+            canonicalRepoRoot: storage.canonicalRepoRoot,
+            wikiDir: storage.wikiDir,
+            storageMode: storage.mode,
+            bridgeOnline,
+            nodeCount: analysis.nodeCount,
+            edgeCount: analysis.edgeCount,
+            hubs: analysis.hubs.slice(0, 12),
+            circularDependencies: analysis.circularDependencies,
+            ...(outputFile ? { outputFile } : {}),
+          },
         }
       }
 
@@ -445,6 +576,16 @@ export function createZhifangsiMcpServer(bridge = new LLMWikiBridge()) {
 
         return {
           content: [{ type: 'text', text }],
+          structuredContent: {
+            moduleName,
+            wikiPath,
+            hasWiki: Boolean(wikiContent),
+            moduleFiles,
+            dependencies,
+            dependents,
+            deepDependents,
+            exportedSymbolsCount: exportedSymbols.length,
+          },
         }
       }
 
@@ -539,30 +680,32 @@ export function createZhifangsiMcpServer(bridge = new LLMWikiBridge()) {
           rootDir: targetDir,
           wikiDir: storage.wikiDir,
         })
+        const analysis = graph.analyze()
         const text = formatInvariantReport(report, { colored: false })
+        const structured = {
+          passed: report.passed,
+          repoRoot: storage.repoRoot,
+          canonicalRepoRoot: storage.canonicalRepoRoot,
+          wikiDir: storage.wikiDir,
+          storageMode: storage.mode,
+          totalInvariants: report.totalInvariants,
+          totalFilesChecked: report.totalFilesChecked,
+          totalViolations: report.totalViolations,
+          summary: report.summary,
+          violations: report.violations,
+          draftViolations: report.draftViolations,
+          driftWarnings: report.driftWarnings,
+          circularDependencies: analysis.circularDependencies,
+        }
         return {
           content: [
             { type: 'text', text },
             {
               type: 'text',
-              text: JSON.stringify(
-                {
-                  passed: report.passed,
-                  wikiDir: storage.wikiDir,
-                  storageMode: storage.mode,
-                  totalInvariants: report.totalInvariants,
-                  totalFilesChecked: report.totalFilesChecked,
-                  totalViolations: report.totalViolations,
-                  summary: report.summary,
-                  violations: report.violations,
-                  draftViolations: report.draftViolations,
-                  driftWarnings: report.driftWarnings,
-                },
-                null,
-                2
-              ),
+              text: JSON.stringify(structured, null, 2),
             },
           ],
+          structuredContent: structured,
         }
       }
 
@@ -585,11 +728,20 @@ export function createZhifangsiMcpServer(bridge = new LLMWikiBridge()) {
         const files = Array.isArray(args.files) ? args.files.map(String) : [String(args.files || '')]
         const graph = buildWorkspaceGraph(targetDir)
         const result = analyzeChangeImpact(targetDir, files, graph, { wikiDir: storage.wikiDir })
+        const structured = {
+          targetFiles: result.targetFiles,
+          directCallers: result.directCallers,
+          deepAffectedFiles: result.deepAffectedFiles,
+          affectedModules: result.affectedModules,
+          affectedWorkflows: result.affectedWorkflows,
+          touchedTopHubs: result.touchedTopHubs,
+        }
         return {
           content: [
             { type: 'text', text: result.markdown },
             { type: 'text', text: JSON.stringify(result, null, 2) },
           ],
+          structuredContent: structured,
         }
       }
 
@@ -676,23 +828,21 @@ export function createZhifangsiMcpServer(bridge = new LLMWikiBridge()) {
           vaultDir: effectiveVault,
           storageMode: globalCfg.storageMode,
         })
+        const structured = {
+          storageMode: globalCfg.storageMode,
+          vaultDir: effectiveVault,
+          totalMatches: entries.length,
+          repos: entries,
+        }
         return {
           content: [
             { type: 'text', text },
             {
               type: 'text',
-              text: JSON.stringify(
-                {
-                  storageMode: globalCfg.storageMode,
-                  vaultDir: effectiveVault,
-                  totalMatches: entries.length,
-                  repos: entries,
-                },
-                null,
-                2
-              ),
+              text: JSON.stringify(structured, null, 2),
             },
           ],
+          structuredContent: structured,
         }
       }
 
@@ -706,8 +856,9 @@ export function createZhifangsiMcpServer(bridge = new LLMWikiBridge()) {
   return server
 }
 
-export async function runZhifangsiMcpServer() {
-  const server = createZhifangsiMcpServer()
+export async function runZhifangsiMcpServer(options: ZhifangsiMcpServerOptions = {}) {
+  const role = options.role ?? parseMcpRoleFromArgv(process.argv.slice(2))
+  const server = createZhifangsiMcpServer(new LLMWikiBridge(), { role })
   const transport = new StdioServerTransport()
   await server.connect(transport)
 }

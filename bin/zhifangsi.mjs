@@ -17,8 +17,9 @@ import {
 import { LLMWikiBridge } from '../dist/bridge/client.js'
 import { syncToLLMWiki } from '../dist/bridge/sync.js'
 import { generateCodebaseSkeleton } from '../dist/ast/skeletonizer.js'
-import { runZhifangsiMcpServer } from '../dist/mcp/server.js'
+import { runZhifangsiMcpServer, parseMcpRoleFromArgv } from '../dist/mcp/server.js'
 import { initWikiProject, bootstrapWikiModules } from '../dist/init/scaffold.js'
+import { analyzeDiffDrift, formatDiffDriftReport } from '../dist/git/diff-analyzer.js'
 import { onboardWikiWorkspace, formatOnboardReport } from '../dist/mcp/onboard.js'
 import {
   getDefaultConfigPath,
@@ -67,6 +68,7 @@ function parseCommandArgs(rawArgs) {
     vaultDir: undefined,
     storageMode: undefined,
     target: undefined,
+    role: undefined,
     register: false,
     json: false,
   }
@@ -105,6 +107,10 @@ function parseCommandArgs(rawArgs) {
       flags.target = rawArgs[++i]
     } else if (token.startsWith('--target=')) {
       flags.target = token.slice('--target='.length)
+    } else if (token === '--role' && rawArgs[i + 1]) {
+      flags.role = rawArgs[++i]
+    } else if (token.startsWith('--role=')) {
+      flags.role = token.slice('--role='.length)
     } else if (!token.startsWith('-')) {
       positional.push(token)
     }
@@ -130,6 +136,8 @@ if (
     args.includes('--qoder') ||
     args.includes('--cursor') ||
     args.includes('--claude') ||
+    args.includes('--superagent') ||
+    args.includes('--dsh') ||
     args.includes('--all') ||
     args.includes('--uninstall') ||
     args.includes('-u'))
@@ -344,22 +352,48 @@ async function main() {
     }
 
     case 'map': {
-      const { positional, storageOptions } = parseCommandArgs(args.slice(1))
+      const { positional, flags, storageOptions } = parseCommandArgs(args.slice(1))
       const targetDir = path.resolve(positional[0] || process.cwd())
       const outFile = positional[1] ? path.resolve(positional[1]) : null
-      console.log(`\x1b[36m[职方司]\x1b[0m 正在测绘代码库舆图: ${targetDir}...`)
+      if (!flags.json) {
+        console.log(`\x1b[36m[职方司]\x1b[0m 正在测绘代码库舆图: ${targetDir}...`)
+      }
       const bridge = new LLMWikiBridge()
       const bridgeOnline = await bridge.isAvailable()
       const graph = buildWorkspaceGraph(targetDir)
+      const analysis = graph.analyze()
       const storage = resolveStoragePaths(targetDir, storageOptions)
       const output = formatZhifangsiMap(targetDir, graph, bridgeOnline, storageOptions)
       if (fs.existsSync(storage.wikiDir)) {
         upsertRepoRegistry(storage)
       }
-      console.log('\n' + output)
       if (outFile) {
         fs.writeFileSync(outFile, output, 'utf-8')
-        console.log(`\x1b[32m✔ 战略舆图已保存至:\x1b[0m ${outFile}`)
+      }
+      if (flags.json) {
+        console.log(
+          JSON.stringify(
+            {
+              repoRoot: storage.repoRoot,
+              canonicalRepoRoot: storage.canonicalRepoRoot,
+              wikiDir: storage.wikiDir,
+              storageMode: storage.mode,
+              bridgeOnline,
+              nodeCount: analysis.nodeCount,
+              edgeCount: analysis.edgeCount,
+              hubs: analysis.hubs.slice(0, 12),
+              circularDependencies: analysis.circularDependencies,
+              ...(outFile ? { outputFile: outFile } : {}),
+            },
+            null,
+            2
+          )
+        )
+      } else {
+        console.log('\n' + output)
+        if (outFile) {
+          console.log(`\x1b[32m✔ 战略舆图已保存至:\x1b[0m ${outFile}`)
+        }
       }
       break
     }
@@ -383,17 +417,39 @@ async function main() {
     }
 
     case 'impact': {
-      const { positional, storageOptions } = parseCommandArgs(args.slice(1))
+      const { positional, flags, storageOptions } = parseCommandArgs(args.slice(1))
       const targetArg = positional[0] || ''
       const targetDir = path.resolve(positional[1] || process.cwd())
       if (!targetArg) {
-        console.log(`用法: zhifangsi impact <file1,file2|module> [dir] [--wiki-dir <path>]`)
+        if (flags.json) {
+          console.log(JSON.stringify({ error: 'missing_target_files' }))
+          process.exitCode = 1
+        } else {
+          console.log(`用法: zhifangsi impact <file1,file2|module> [dir] [--wiki-dir <path>] [--json]`)
+        }
         break
       }
       const files = targetArg.split(',').map((s) => s.trim()).filter(Boolean)
       const graph = buildWorkspaceGraph(targetDir)
       const result = analyzeChangeImpact(targetDir, files, graph, storageOptions)
-      console.log('\n' + result.markdown)
+      if (flags.json) {
+        console.log(
+          JSON.stringify(
+            {
+              targetFiles: result.targetFiles,
+              directCallers: result.directCallers,
+              deepAffectedFiles: result.deepAffectedFiles,
+              affectedModules: result.affectedModules,
+              affectedWorkflows: result.affectedWorkflows,
+              touchedTopHubs: result.touchedTopHubs,
+            },
+            null,
+            2
+          )
+        )
+      } else {
+        console.log('\n' + result.markdown)
+      }
       break
     }
 
@@ -433,11 +489,41 @@ async function main() {
     case 'check':
     case 'lint':
     case 'invariants': {
-      const { positional, storageOptions } = parseCommandArgs(args.slice(1))
+      const { positional, flags, storageOptions } = parseCommandArgs(args.slice(1))
       const targetDir = path.resolve(positional[0] || process.cwd())
       const storage = resolveStoragePaths(targetDir, storageOptions)
-      console.log(`\x1b[36m[职方司]\x1b[0m 正在巡检查验关防守则与架构不变量: ${targetDir} (知识库: ${storage.wikiDir})...`)
       const invariants = loadInvariantsFromWorkspace(targetDir, storageOptions)
+      if (flags.json) {
+        const graph = buildWorkspaceGraph(targetDir)
+        const analysis = graph.analyze()
+        const report = checkInvariants(invariants, graph, { rootDir: targetDir, ...storageOptions })
+        console.log(
+          JSON.stringify(
+            {
+              passed: report.passed,
+              repoRoot: storage.repoRoot,
+              canonicalRepoRoot: storage.canonicalRepoRoot,
+              wikiDir: storage.wikiDir,
+              storageMode: storage.mode,
+              totalInvariants: report.totalInvariants,
+              totalFilesChecked: report.totalFilesChecked,
+              totalViolations: report.totalViolations,
+              summary: report.summary,
+              violations: report.violations,
+              draftViolations: report.draftViolations,
+              driftWarnings: report.driftWarnings,
+              circularDependencies: analysis.circularDependencies,
+            },
+            null,
+            2
+          )
+        )
+        if (!report.passed) {
+          process.exitCode = 1
+        }
+        break
+      }
+      console.log(`\x1b[36m[职方司]\x1b[0m 正在巡检查验关防守则与架构不变量: ${targetDir} (知识库: ${storage.wikiDir})...`)
       if (invariants.length === 0) {
         console.log(`\x1b[33m[提示]\x1b[0m 未在 \`${path.join(storage.wikiDir, 'invariants')}\` 发现任何关防守则 (.md 文件)。`)
         console.log(`您可在该目录下创建规范文档，定义诸如跨层调用限制与单向数据流规则。`)
@@ -453,8 +539,25 @@ async function main() {
       break
     }
 
+    case 'diff-check': {
+      const { positional, flags, storageOptions } = parseCommandArgs(args.slice(1))
+      const baseRef = positional[0] || 'HEAD~1'
+      const targetDir = path.resolve(positional[1] || process.cwd())
+      const report = analyzeDiffDrift(targetDir, { ...storageOptions, baseRef })
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2))
+      } else {
+        console.log(formatDiffDriftReport(report))
+      }
+      if (report.blockingViolations.length > 0 || report.touchedCycles.length > 0) {
+        process.exitCode = 1
+      }
+      break
+    }
+
     case 'mcp': {
-      await runZhifangsiMcpServer()
+      const role = parseMcpRoleFromArgv(args.slice(1))
+      await runZhifangsiMcpServer({ role })
       break
     }
 

@@ -6,6 +6,7 @@ import { pathToFileURL } from 'url'
 import {
   createZhifangsiMcpServer,
   fileUriToLocalPath,
+  parseMcpRoleFromArgv,
   resolveDefaultTargetDir,
 } from '../src/mcp/server'
 import { LLMWikiBridge } from '../src/bridge/client'
@@ -186,5 +187,65 @@ describe('Zhifangsi MCP Server & Tools', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
+  })
+
+  it('partitions MCP tools by --role (router / worker / readonly) and emits structuredContent', async () => {
+    expect(parseMcpRoleFromArgv(['--role', 'router'])).toBe('router')
+    expect(parseMcpRoleFromArgv(['--role=worker'])).toBe('worker')
+    expect(parseMcpRoleFromArgv([], { ZHIFANGSI_MCP_ROLE: 'readonly' })).toBe('readonly')
+    expect(parseMcpRoleFromArgv([])).toBe('all')
+
+    const routerServer = createZhifangsiMcpServer(new LLMWikiBridge({ baseUrl: 'http://127.0.0.1:99999' }), {
+      role: 'router',
+    })
+    const listHandler = (routerServer as any)._requestHandlers.get('tools/list')
+    const callHandler = (routerServer as any)._requestHandlers.get('tools/call')
+
+    const routerTools = (await listHandler({ method: 'tools/list', params: {} }, {})).tools
+    const routerNames = routerTools.map((t: any) => t.name)
+    expect(routerNames).toEqual(
+      expect.arrayContaining(['zhifangsi_repos', 'zhifangsi_impact', 'zhifangsi_search', 'zhifangsi_map'])
+    )
+    expect(routerNames).not.toContain('zhifangsi_init')
+    expect(routerNames).not.toContain('zhifangsi_bootstrap')
+    expect(routerNames).not.toContain('zhifangsi_skeleton')
+
+    const mapTool = routerTools.find((t: any) => t.name === 'zhifangsi_map')
+    expect(mapTool.inputSchema.properties.output_file).toBeUndefined()
+
+    // Calling disallowed tool returns isError + structuredContent
+    const denied = await callHandler(
+      { method: 'tools/call', params: { name: 'zhifangsi_init', arguments: {} } },
+      {}
+    )
+    expect(denied.isError).toBe(true)
+    expect(denied.structuredContent?.error).toBe('tool_not_allowed_for_role')
+
+    // Calling zhifangsi_map with output_file in router role is blocked
+    const deniedWrite = await callHandler(
+      { method: 'tools/call', params: { name: 'zhifangsi_map', arguments: { output_file: 'SHOULD_NOT_WRITE.md' } } },
+      {}
+    )
+    expect(deniedWrite.isError).toBe(true)
+    expect(deniedWrite.structuredContent?.error).toBe('write_not_allowed_for_role')
+
+    // Structured content emitted on impact & check_invariants
+    const impactResp = await callHandler(
+      { method: 'tools/call', params: { name: 'zhifangsi_impact', arguments: { files: ['src/ast/types.ts'] } } },
+      {}
+    )
+    expect(impactResp.structuredContent?.targetFiles).toContain('src/ast/types.ts')
+    expect(Array.isArray(impactResp.structuredContent?.touchedTopHubs)).toBe(true)
+
+    const workerServer = createZhifangsiMcpServer(new LLMWikiBridge({ baseUrl: 'http://127.0.0.1:99999' }), {
+      role: 'worker',
+    })
+    const workerCall = (workerServer as any)._requestHandlers.get('tools/call')
+    const checkResp = await workerCall(
+      { method: 'tools/call', params: { name: 'zhifangsi_check_invariants', arguments: {} } },
+      {}
+    )
+    expect(typeof checkResp.structuredContent?.passed).toBe('boolean')
+    expect(Array.isArray(checkResp.structuredContent?.circularDependencies)).toBe(true)
   })
 })

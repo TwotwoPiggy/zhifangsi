@@ -652,6 +652,19 @@ export function runInstaller(rawArgs = [], options = {}) {
   const hasQoderFlag = rawArgs.includes('--qoder')
   const hasClaudeFlag = rawArgs.includes('--claude')
   const hasCursorFlag = rawArgs.includes('--cursor')
+  const hasSuperagentFlag = rawArgs.includes('--superagent')
+  const hasDshFlag = rawArgs.includes('--dsh')
+
+  let explicitRole = undefined
+  for (let i = 0; i < rawArgs.length; i++) {
+    if (rawArgs[i] === '--role' && rawArgs[i + 1]) {
+      explicitRole = rawArgs[i + 1].trim().toLowerCase()
+    } else if (rawArgs[i].startsWith('--role=')) {
+      explicitRole = rawArgs[i].slice('--role='.length).trim().toLowerCase()
+    }
+  }
+  const validRoles = new Set(['all', 'router', 'worker', 'readonly'])
+  const normalizedRole = explicitRole && validRoles.has(explicitRole) ? explicitRole : undefined
 
   const hasExplicitTarget =
     hasAll ||
@@ -660,7 +673,9 @@ export function runInstaller(rawArgs = [], options = {}) {
     hasVscodeFlag ||
     hasQoderFlag ||
     hasClaudeFlag ||
-    hasCursorFlag
+    hasCursorFlag ||
+    hasSuperagentFlag ||
+    hasDshFlag
 
   const wantCopilotGlobal =
     hasAll ||
@@ -673,6 +688,8 @@ export function runInstaller(rawArgs = [], options = {}) {
   const wantQoder = hasQoderFlag || hasClaudeFlag || hasAll
   const qoderOrClaudeRuntime = hasClaudeFlag && !hasQoderFlag ? 'claude' : 'qoder'
   const wantCursor = hasCursorFlag || hasAll
+  const wantSuperagent = hasSuperagentFlag || hasAll
+  const wantDsh = hasDshFlag || hasAll
   const wantAntigravity = hasAll || hasAntigravityFlag || !hasExplicitTarget
 
   const geminiRoot = path.join(homeDir, '.gemini')
@@ -683,6 +700,15 @@ export function runInstaller(rawArgs = [], options = {}) {
     path.join(geminiRoot, 'config', 'mcp_config.json'),
     path.join(geminiRoot, 'antigravity', 'mcp_config.json'),
   ]
+
+  const superagentRoot = path.join(homeDir, '.superagent')
+  const superagentSkillsDir = path.join(superagentRoot, 'skills')
+  const superagentMcpFile = path.join(superagentRoot, 'mcp.json')
+  const superagentSchemaDir = path.join(superagentRoot, 'mcp-schemas', 'zhifangsi')
+
+  const dshRoot = path.join(homeDir, '.dsh')
+  const dshSkillsDir = path.join(dshRoot, 'skills')
+  const dshMcpFile = path.join(dshRoot, 'mcp_config.json')
 
   const copilotSkillsDir = path.join(copilotHome, 'skills')
   const copilotInstructionsFile = path.join(copilotHome, 'instructions', 'zhifangsi.instructions.md')
@@ -704,6 +730,10 @@ export function runInstaller(rawArgs = [], options = {}) {
         (Boolean(manifest.runtimes?.copilot) ||
           fs.existsSync(path.join(copilotSkillsDir, 'zhifangsi')) ||
           fs.existsSync(copilotInstructionsFile)))
+    const shouldUninstallSuperagent =
+      wantSuperagent || (!hasExplicitTarget && Boolean(manifest.runtimes?.superagent))
+    const shouldUninstallDsh =
+      wantDsh || (!hasExplicitTarget && Boolean(manifest.runtimes?.dsh))
 
     if (wantAntigravity) {
       // 1. 移除 Skills（合并源码目录与已记录清单，防止漏删旧版本子技能）
@@ -801,6 +831,28 @@ export function runInstaller(rawArgs = [], options = {}) {
         console.log(`   \x1b[32m✔ [Cursor]\x1b[0m 已清理 ${cursorMcpFile}`)
       }
       removeWorkspaceRecord(manifest, 'cursor', cwd)
+    }
+
+    if (shouldUninstallSuperagent) {
+      const prevSa = manifest.runtimes?.superagent
+      removeSkillsDirectory(pkgRoot, superagentSkillsDir, prevSa?.skills)
+      if (removeServerFromJsonFile(superagentMcpFile, 'mcpServers', 'zhifangsi')) {
+        console.log(`   \x1b[32m✔ [SuperAgent]\x1b[0m 已清理全局 MCP 配置: ${superagentMcpFile}`)
+      }
+      if (fs.existsSync(superagentSchemaDir)) {
+        fs.rmSync(superagentSchemaDir, { recursive: true, force: true })
+        console.log(`   \x1b[32m✔ [SuperAgent]\x1b[0m 已移除静态 MCP Schema 缓存: ${superagentSchemaDir}`)
+      }
+      delete manifest.runtimes.superagent
+    }
+
+    if (shouldUninstallDsh) {
+      const prevDsh = manifest.runtimes?.dsh
+      removeSkillsDirectory(pkgRoot, dshSkillsDir, prevDsh?.skills)
+      if (removeServerFromJsonFile(dshMcpFile, 'mcpServers', 'zhifangsi')) {
+        console.log(`   \x1b[32m✔ [DSH]\x1b[0m 已清理全局 MCP 配置: ${dshMcpFile}`)
+      }
+      delete manifest.runtimes.dsh
     }
 
     const globalManifestPath = getInstallManifestPath(homeDir)
@@ -976,6 +1028,98 @@ export function runInstaller(rawArgs = [], options = {}) {
     installedRuntimes.push('copilot')
   }
 
+  // 3.9 Universal SuperAgent 全局安装 (~/.superagent/mcp.json + skills + 静态 mcp-schemas 缓存)
+  if (wantSuperagent) {
+    const saRole = normalizedRole || 'worker'
+    const saArgs = saRole === 'all' ? [mcpServerScript] : [mcpServerScript, '--role', saRole]
+    const saTrust = saRole === 'all' ? 'default' : 'readonly'
+    console.log(`\n[SuperAgent] 正在同步全局 Skills、角色裁剪 MCP (${saRole}) 与静态 Schema 缓存...`)
+    let saSkills = []
+    try {
+      saSkills = syncSkillsDirectory(pkgRoot, superagentSkillsDir)
+    } catch (err) {
+      console.error(`   \x1b[31m✖ 部署 SuperAgent Skills 失败:\x1b[0m`, err)
+    }
+
+    try {
+      upsertServerInJsonFile(superagentMcpFile, 'mcpServers', 'zhifangsi', {
+        command: nodePath,
+        args: saArgs,
+        trust: saTrust,
+      })
+      console.log(`   \x1b[32m✔ [SuperAgent MCP]\x1b[0m ${superagentMcpFile} (role=${saRole}, trust=${saTrust})`)
+    } catch (err) {
+      console.error(`   \x1b[31m✖ 写入 SuperAgent MCP 配置失败:\x1b[0m`, err)
+    }
+
+    try {
+      fs.mkdirSync(superagentSchemaDir, { recursive: true })
+      for (const tool of TOOL_DEFINITIONS) {
+        fs.writeFileSync(
+          path.join(superagentSchemaDir, `${tool.name}.json`),
+          JSON.stringify(tool, null, 2),
+          'utf-8'
+        )
+      }
+      fs.writeFileSync(path.join(superagentSchemaDir, 'instructions.md'), INSTRUCTIONS_CONTENT, 'utf-8')
+      console.log(`   \x1b[32m✔ [SuperAgent Schema 缓存]\x1b[0m ${superagentSchemaDir} (${TOOL_DEFINITIONS.length} 工具)`)
+    } catch (err) {
+      console.error(`   \x1b[31m✖ 生成 SuperAgent Schema 缓存失败:\x1b[0m`, err)
+    }
+
+    manifest.runtimes.superagent = {
+      version,
+      installed_at: nowIso,
+      source: pkgRoot,
+      runtime: 'superagent',
+      scope: 'global',
+      role: saRole,
+      skillsDir: superagentSkillsDir,
+      skills: saSkills,
+      mcpConfigFile: superagentMcpFile,
+      schemaDir: superagentSchemaDir,
+      mcp_tools: TOOL_DEFINITIONS.map((t) => t.name),
+    }
+    installedRuntimes.push('superagent')
+  }
+
+  // 3.10 DeepSeek Harness (DSH) 全局安装 (~/.dsh/mcp_config.json + skills)
+  if (wantDsh) {
+    const dshRole = normalizedRole || 'all'
+    const dshArgs = dshRole === 'all' ? [mcpServerScript] : [mcpServerScript, '--role', dshRole]
+    console.log(`\n[DSH] 正在同步 DeepSeek Harness Skills 与 MCP 配置 (role=${dshRole})...`)
+    let dshSkills = []
+    try {
+      dshSkills = syncSkillsDirectory(pkgRoot, dshSkillsDir)
+    } catch (err) {
+      console.error(`   \x1b[31m✖ 部署 DSH Skills 失败:\x1b[0m`, err)
+    }
+
+    try {
+      upsertServerInJsonFile(dshMcpFile, 'mcpServers', 'zhifangsi', {
+        command: nodePath,
+        args: dshArgs,
+      })
+      console.log(`   \x1b[32m✔ [DSH MCP]\x1b[0m ${dshMcpFile}`)
+    } catch (err) {
+      console.error(`   \x1b[31m✖ 写入 DSH MCP 配置失败:\x1b[0m`, err)
+    }
+
+    manifest.runtimes.dsh = {
+      version,
+      installed_at: nowIso,
+      source: pkgRoot,
+      runtime: 'dsh',
+      scope: 'global',
+      role: dshRole,
+      skillsDir: dshSkillsDir,
+      skills: dshSkills,
+      mcpConfigFile: dshMcpFile,
+      mcp_tools: TOOL_DEFINITIONS.map((t) => t.name),
+    }
+    installedRuntimes.push('dsh')
+  }
+
   // 4. 可选：为当前工作区注入 VS Code Copilot / Qoder / Cursor / Claude 配置
   if (wantVscodeWorkspace) {
     const vscodeMcpFile = path.join(cwd, '.vscode', 'mcp.json')
@@ -1077,6 +1221,16 @@ export function runInstaller(rawArgs = [], options = {}) {
         `  \x1b[2m(若使用旧版 VS Code Local harness，可附加 --vscode-profile 同步至 Code/User/mcp.json)\x1b[0m`
       )
     }
+  }
+  if (installedRuntimes.includes('superagent')) {
+    summaryLines.push(
+      `• \x1b[36mUniversal SuperAgent (全局)\x1b[0m: 已注入 Skills (${superagentSkillsDir})、角色裁剪 MCP (${superagentMcpFile}) 与静态懒加载 Schema 缓存 (${superagentSchemaDir})。`
+    )
+  }
+  if (installedRuntimes.includes('dsh')) {
+    summaryLines.push(
+      `• \x1b[36mDeepSeek Harness / DSH (全局)\x1b[0m: 已注入 Skills (${dshSkillsDir}) 与 MCP (${dshMcpFile})。`
+    )
   }
   for (const ws of installedWorkspaces) {
     summaryLines.push(

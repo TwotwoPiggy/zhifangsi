@@ -38,6 +38,7 @@ export type StorageResolutionSource =
 
 export interface ResolvedStoragePaths {
   repoRoot: string
+  canonicalRepoRoot: string
   storageRoot: string
   wikiDir: string
   mode: 'local' | 'centralized' | 'custom'
@@ -310,13 +311,67 @@ function resolveCustomWikiPair(
 }
 
 /**
+ * 解析目标目录的主仓库根路径：若目标位于 Git Worktree（`.git` 为指向 `.../.git/worktrees/<name>` 的文件），
+ * 则通过 `commondir` 回溯主仓根路径用于计算 slug、外置 Vault 与覆盖映射；非 Worktree 或损坏时静默回退原路径。
+ */
+// @biz BIZ-20261205-01 [RULE-02]: Git worktree 回溯主仓解析外置 Vault 与覆盖配置，AST 扫描仍作用于当前 worktree
+export function resolveCanonicalGitRoot(repoDir: string): string {
+  const resolvedRepo = path.resolve(expandHomePath(repoDir))
+  const dotGitPath = path.join(resolvedRepo, '.git')
+  try {
+    if (!fs.existsSync(dotGitPath)) return resolvedRepo
+    const stat = fs.statSync(dotGitPath)
+    if (!stat.isFile()) return resolvedRepo
+
+    const content = fs.readFileSync(dotGitPath, 'utf-8')
+    const match = content.match(/^\s*gitdir:\s*(.+?)\s*$/im)
+    if (!match || !match[1]) return resolvedRepo
+
+    const rawGitDir = match[1].trim()
+    const gitDir = path.isAbsolute(rawGitDir)
+      ? path.resolve(rawGitDir)
+      : path.resolve(resolvedRepo, rawGitDir)
+
+    let commonGitDir: string | undefined
+    const commonDirFile = path.join(gitDir, 'commondir')
+    if (fs.existsSync(commonDirFile) && fs.statSync(commonDirFile).isFile()) {
+      const commonRel = fs.readFileSync(commonDirFile, 'utf-8').trim()
+      if (commonRel) {
+        commonGitDir = path.isAbsolute(commonRel)
+          ? path.resolve(commonRel)
+          : path.resolve(gitDir, commonRel)
+      }
+    }
+
+    if (!commonGitDir) {
+      const normGitDir = gitDir.replace(/\\/g, '/')
+      const worktreeMatch = normGitDir.match(/^(.+\/\.git)\/worktrees\/[^/]+$/i)
+      if (worktreeMatch && worktreeMatch[1]) {
+        commonGitDir = path.resolve(worktreeMatch[1])
+      }
+    }
+
+    if (!commonGitDir) return resolvedRepo
+    if (path.basename(commonGitDir).toLowerCase() !== '.git') return resolvedRepo
+
+    const mainRoot = path.dirname(commonGitDir)
+    if (fs.existsSync(mainRoot) && fs.statSync(mainRoot).isDirectory()) {
+      return mainRoot
+    }
+    return resolvedRepo
+  } catch {
+    return resolvedRepo
+  }
+}
+
+/**
  * 解析目标代码库的知识库实际存储路径。
  *
  * 优先级（高 -> 低）：
  * 1. 显式参数 options.wikiDir / options.storageMode / options.vaultDir
  * 2. 环境变量 ZHIFANGSI_WIKI_DIR / ZHIFANGSI_STORAGE_MODE / ZHIFANGSI_VAULT_DIR
- * 3. 项目级配置 <repoRoot>/.zhifangsi.json
- * 4. 全局配置 ~/.zhifangsi/config.json 的 repoOverrides（单仓库覆盖）
+ * 3. 项目级配置 <repoRoot>/.zhifangsi.json（Worktree 无配置时回溯主仓）
+ * 4. 全局配置 ~/.zhifangsi/config.json 的 repoOverrides（单仓库覆盖，支持 Worktree 回溯主仓）
  * 5. 全局配置 storageMode === 'centralized' -> <vaultDir>/repos/<slug>/wiki
  * 6. 默认回退：原位本地模式 <repoRoot>/wiki
  */
@@ -325,8 +380,11 @@ export function resolveStoragePaths(
   options: StorageResolveOptions = {}
 ): ResolvedStoragePaths {
   const repoRoot = path.resolve(expandHomePath(repoDir))
+  const canonicalRepoRoot = resolveCanonicalGitRoot(repoRoot)
   const globalCfg = loadGlobalConfig(options.configPath)
-  const projectCfg = loadProjectConfig(repoRoot)
+  const projectCfg =
+    loadProjectConfig(repoRoot) ||
+    (canonicalRepoRoot !== repoRoot ? loadProjectConfig(canonicalRepoRoot) : null)
 
   const envVaultDir = process.env.ZHIFANGSI_VAULT_DIR
     ? path.resolve(expandHomePath(process.env.ZHIFANGSI_VAULT_DIR))
@@ -335,13 +393,14 @@ export function resolveStoragePaths(
     ? path.resolve(expandHomePath(options.vaultDir))
     : envVaultDir || globalCfg.vaultDir
   const registryPath = path.join(vaultDir, 'registry.json')
-  const slug = computeRepoSlug(repoRoot, vaultDir, projectCfg?.slug)
+  const slug = computeRepoSlug(canonicalRepoRoot, vaultDir, projectCfg?.slug)
 
   // 1a. 显式 wikiDir
   if (options.wikiDir && options.wikiDir.trim()) {
     const { storageRoot, wikiDir } = resolveCustomWikiPair(repoRoot, options.wikiDir.trim())
     return {
       repoRoot,
+      canonicalRepoRoot,
       storageRoot,
       wikiDir,
       mode: 'custom',
@@ -357,6 +416,7 @@ export function resolveStoragePaths(
     const storageRoot = path.join(vaultDir, 'repos', slug)
     return {
       repoRoot,
+      canonicalRepoRoot,
       storageRoot,
       wikiDir: path.join(storageRoot, 'wiki'),
       mode: 'centralized',
@@ -369,6 +429,7 @@ export function resolveStoragePaths(
   if (options.storageMode === 'local') {
     return {
       repoRoot,
+      canonicalRepoRoot,
       storageRoot: repoRoot,
       wikiDir: path.join(repoRoot, 'wiki'),
       mode: 'local',
@@ -387,6 +448,7 @@ export function resolveStoragePaths(
     )
     return {
       repoRoot,
+      canonicalRepoRoot,
       storageRoot,
       wikiDir,
       mode: 'custom',
@@ -403,6 +465,7 @@ export function resolveStoragePaths(
     const storageRoot = path.join(vaultDir, 'repos', slug)
     return {
       repoRoot,
+      canonicalRepoRoot,
       storageRoot,
       wikiDir: path.join(storageRoot, 'wiki'),
       mode: 'centralized',
@@ -415,6 +478,7 @@ export function resolveStoragePaths(
   if (envMode === 'local') {
     return {
       repoRoot,
+      canonicalRepoRoot,
       storageRoot: repoRoot,
       wikiDir: path.join(repoRoot, 'wiki'),
       mode: 'local',
@@ -428,12 +492,13 @@ export function resolveStoragePaths(
   // 3. 项目级配置 .zhifangsi.json
   if (projectCfg) {
     if (projectCfg.wikiDir) {
-      const { storageRoot, wikiDir } = resolveCustomWikiPair(repoRoot, projectCfg.wikiDir)
+      const { storageRoot, wikiDir } = resolveCustomWikiPair(canonicalRepoRoot, projectCfg.wikiDir)
       const resolvedStorageRoot = projectCfg.storageRoot
-        ? path.resolve(repoRoot, expandHomePath(projectCfg.storageRoot))
+        ? path.resolve(canonicalRepoRoot, expandHomePath(projectCfg.storageRoot))
         : storageRoot
       return {
         repoRoot,
+        canonicalRepoRoot,
         storageRoot: resolvedStorageRoot,
         wikiDir,
         mode: 'custom',
@@ -447,9 +512,10 @@ export function resolveStoragePaths(
       const expandedRoot = expandHomePath(projectCfg.storageRoot)
       const storageRoot = path.isAbsolute(expandedRoot)
         ? path.resolve(expandedRoot)
-        : path.resolve(repoRoot, expandedRoot)
+        : path.resolve(canonicalRepoRoot, expandedRoot)
       return {
         repoRoot,
+        canonicalRepoRoot,
         storageRoot,
         wikiDir: path.join(storageRoot, 'wiki'),
         mode: 'custom',
@@ -463,6 +529,7 @@ export function resolveStoragePaths(
       const storageRoot = path.join(vaultDir, 'repos', slug)
       return {
         repoRoot,
+        canonicalRepoRoot,
         storageRoot,
         wikiDir: path.join(storageRoot, 'wiki'),
         mode: 'centralized',
@@ -475,6 +542,7 @@ export function resolveStoragePaths(
     if (projectCfg.storageMode === 'local') {
       return {
         repoRoot,
+        canonicalRepoRoot,
         storageRoot: repoRoot,
         wikiDir: path.join(repoRoot, 'wiki'),
         mode: 'local',
@@ -486,21 +554,32 @@ export function resolveStoragePaths(
     }
   }
 
-  // 4. 全局配置中的单仓库路径覆盖
+  // 4. 全局配置中的单仓库路径覆盖（优先匹配当前目录，未命中时回溯主仓路径）
   const targetKey = normalizeRepoKey(repoRoot)
+  const canonicalKey = normalizeRepoKey(canonicalRepoRoot)
+  let matchedOverride: string | undefined
   for (const [configuredRepo, configuredWiki] of Object.entries(globalCfg.repoOverrides)) {
-    if (normalizeRepoKey(configuredRepo) === targetKey) {
-      const { storageRoot, wikiDir } = resolveCustomWikiPair(repoRoot, configuredWiki)
-      return {
-        repoRoot,
-        storageRoot,
-        wikiDir,
-        mode: 'custom',
-        source: 'global-override',
-        slug,
-        vaultDir,
-        registryPath,
-      }
+    const normConfigured = normalizeRepoKey(configuredRepo)
+    if (normConfigured === targetKey) {
+      matchedOverride = configuredWiki
+      break
+    }
+    if (normConfigured === canonicalKey && !matchedOverride) {
+      matchedOverride = configuredWiki
+    }
+  }
+  if (matchedOverride) {
+    const { storageRoot, wikiDir } = resolveCustomWikiPair(canonicalRepoRoot, matchedOverride)
+    return {
+      repoRoot,
+      canonicalRepoRoot,
+      storageRoot,
+      wikiDir,
+      mode: 'custom',
+      source: 'global-override',
+      slug,
+      vaultDir,
+      registryPath,
     }
   }
 
@@ -509,6 +588,7 @@ export function resolveStoragePaths(
     const storageRoot = path.join(vaultDir, 'repos', slug)
     return {
       repoRoot,
+      canonicalRepoRoot,
       storageRoot,
       wikiDir: path.join(storageRoot, 'wiki'),
       mode: 'centralized',
@@ -522,6 +602,7 @@ export function resolveStoragePaths(
   // 6. 默认回退：原位本地模式
   return {
     repoRoot,
+    canonicalRepoRoot,
     storageRoot: repoRoot,
     wikiDir: path.join(repoRoot, 'wiki'),
     mode: 'local',
@@ -652,8 +733,9 @@ export function upsertRepoRegistry(
     return null
   }
 
-  const extracted = extractSummaryFromWorkspace(storage.repoRoot, storage.storageRoot)
-  const projectCfg = loadProjectConfig(storage.repoRoot)
+  const registryRepoPath = storage.canonicalRepoRoot || storage.repoRoot
+  const extracted = extractSummaryFromWorkspace(registryRepoPath, storage.storageRoot)
+  const projectCfg = loadProjectConfig(registryRepoPath)
   const modules = listMarkdownSlugs(path.join(storage.wikiDir, 'modules'))
   const workflows = listMarkdownSlugs(path.join(storage.wikiDir, 'workflows'))
   const invariants = listMarkdownSlugs(path.join(storage.wikiDir, 'invariants'))
@@ -670,7 +752,7 @@ export function upsertRepoRegistry(
   const entry: RepoRegistryEntry = {
     slug: storage.slug,
     name: meta.name || extracted.name || storage.slug,
-    repoPath: storage.repoRoot,
+    repoPath: registryRepoPath,
     storageRoot: storage.storageRoot,
     wikiDir: storage.wikiDir,
     storageMode: storage.mode,
@@ -684,7 +766,7 @@ export function upsertRepoRegistry(
   }
 
   const registry = loadRepoRegistry(storage.vaultDir)
-  const targetKey = normalizeRepoKey(storage.repoRoot)
+  const targetKey = normalizeRepoKey(registryRepoPath)
   const idx = registry.repos.findIndex((r) => normalizeRepoKey(r.repoPath) === targetKey)
   if (idx >= 0) {
     registry.repos[idx] = entry
