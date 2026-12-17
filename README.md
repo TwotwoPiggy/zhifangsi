@@ -82,6 +82,7 @@ npm install -g zhifangsi
 # 2. 一键将 8 项 Skills 与 11 大 MCP 军机工具注入目标 AI 宿主：
 zhifangsi install --antigravity              # Antigravity 全局
 zhifangsi install --copilot                  # VS Code Copilot 全局 (Agent Skills + Instructions + MCP)
+zhifangsi install --copilot --lean           # 追加：MCP 走 gateway 链式派发，常驻工具 11→3（省 Token）
 zhifangsi install --copilot --vscode-profile # 同时兼容旧版 VS Code Local harness (Code/User/mcp.json)
 
 # 或免全局安装，直接通过 npx 一键注入：
@@ -316,13 +317,15 @@ zhifangsi check . --wiki-dir D:/custom/my-app/wiki
     "zhifangsi": {
       "type": "local",
       "command": "npx",
-      "args": ["-y", "zhifangsi", "mcp"],
+      "args": ["-y", "zhifangsi", "mcp", "--role", "gateway"],
       "tools": ["*"]
     }
   }
 }
 ```
 > 使用 `zhifangsi install --copilot` 时，会同步将 8 项 Agent Skills 写入 `~/.copilot/skills/`、全局指引写入 `~/.copilot/instructions/zhifangsi.instructions.md`、MCP 配置写入 `~/.copilot/mcp-config.json`；并且 MCP Server 原生支持 **MCP Roots** 自动感知当前打开的 VS Code 工作区根目录。若仍使用旧版 VS Code Local harness，可附加 `--vscode-profile` 同步写入 `Code/User/mcp.json`。
+
+> **Token 预算提示**：MCP 工具的 JSON Schema 会随每轮对话常驻上下文。本工程 11 个工具的 schema 实测约 5.3k 字符（≈2.4k tokens）；`--role worker` 降到 8 工具 ~3.4k 字符，`--lean`（等价 `--role gateway`）降到 3 个元工具 **~1.0k 字符**，其余工具通过 `zhifangsi_invoke` / `zhifangsi_capabilities` 按需派发。`--copilot` / `--vscode` 现已默认使用 `--role worker`。
 
 #### VS Code 工作区（`.vscode/mcp.json`）
 ```json

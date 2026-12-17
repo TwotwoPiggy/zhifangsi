@@ -29,10 +29,12 @@ import {
   setRepoOverride,
   unsetRepoOverride,
   resolveStoragePaths,
+} from '../dist/config/storage.js'
+import {
   upsertRepoRegistry,
   searchRepoRegistry,
   formatRepoRegistryReport,
-} from '../dist/config/storage.js'
+} from '../dist/config/registry.js'
 import { runInstaller } from '../scripts/install-antigravity.mjs'
 import { runUpdater } from '../scripts/zhifangsi-update.mjs'
 
@@ -68,6 +70,8 @@ function parseCommandArgs(rawArgs) {
     vaultDir: undefined,
     storageMode: undefined,
     target: undefined,
+    scope: undefined,
+    includeTests: false,
     role: undefined,
     register: false,
     json: false,
@@ -107,6 +111,12 @@ function parseCommandArgs(rawArgs) {
       flags.target = rawArgs[++i]
     } else if (token.startsWith('--target=')) {
       flags.target = token.slice('--target='.length)
+    } else if (token === '--include-tests') {
+      flags.includeTests = true
+    } else if (token === '--scope' && rawArgs[i + 1]) {
+      flags.scope = rawArgs[++i]
+    } else if (token.startsWith('--scope=')) {
+      flags.scope = token.slice('--scope='.length)
     } else if (token === '--role' && rawArgs[i + 1]) {
       flags.role = rawArgs[++i]
     } else if (token.startsWith('--role=')) {
@@ -360,10 +370,14 @@ async function main() {
       }
       const bridge = new LLMWikiBridge()
       const bridgeOnline = await bridge.isAvailable()
-      const graph = buildWorkspaceGraph(targetDir)
+      const graph = buildWorkspaceGraph(targetDir, { scope: flags.scope })
       const analysis = graph.analyze()
       const storage = resolveStoragePaths(targetDir, storageOptions)
-      const output = formatZhifangsiMap(targetDir, graph, bridgeOnline, storageOptions)
+      const output = formatZhifangsiMap(targetDir, graph, bridgeOnline, {
+        ...storageOptions,
+        scope: flags.scope,
+        includeTests: flags.includeTests,
+      })
       if (fs.existsSync(storage.wikiDir)) {
         upsertRepoRegistry(storage)
       }

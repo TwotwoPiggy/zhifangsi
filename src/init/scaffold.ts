@@ -9,9 +9,9 @@ import {
 } from '../ast/skeletonizer.js'
 import {
   resolveStoragePaths,
-  upsertRepoRegistry,
   type StorageResolveOptions,
 } from '../config/storage.js'
+import { upsertRepoRegistry } from '../config/registry.js'
 
 export interface InitProjectOptions extends StorageResolveOptions {
   projectName?: string

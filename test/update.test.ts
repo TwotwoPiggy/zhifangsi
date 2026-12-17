@@ -164,8 +164,9 @@ describe('zhifangsi update & multi-host install manifest', () => {
     })
     expect(agyRes.installedRuntimes).toContain('antigravity')
     expect(fs.existsSync(getAntigravityManifestPath(fakeHome))).toBe(true)
+    expect(fs.existsSync(path.join(fakeHome, '.gemini', 'antigravity', 'skills', 'zhifangsi', 'SKILL.md'))).toBe(true)
     expect(fs.existsSync(path.join(fakeHome, '.gemini', 'antigravity', 'skills', 'zhifangsi-update', 'SKILL.md'))).toBe(
-      true
+      false
     )
 
     // 2. 安装项目级 VS Code 与 Cursor
@@ -174,7 +175,7 @@ describe('zhifangsi update & multi-host install manifest', () => {
 
     const manifest = loadInstallManifest(fakeHome)
     expect(manifest.runtimes.antigravity?.runtime).toBe('antigravity')
-    expect(manifest.runtimes.antigravity?.skills).toContain('zhifangsi-update')
+    expect(manifest.runtimes.antigravity?.skills).toEqual(['zhifangsi'])
     expect(manifest.workspaces.map((w: { runtime: string }) => w.runtime).sort()).toEqual(['cursor', 'vscode'])
     expect(fs.existsSync(path.join(wsA, '.vscode', 'mcp.json'))).toBe(true)
     expect(fs.existsSync(path.join(wsB, '.cursor', 'mcp.json'))).toBe(true)
@@ -524,10 +525,10 @@ describe('zhifangsi update & multi-host install manifest', () => {
     expect(res.installedRuntimes).toEqual(['copilot'])
     expect(res.installedWorkspaces).toEqual([])
 
-    // 验证 8 项 Agent Skills 已写入 ~/.copilot/skills/
+    // 验证单一主 Agent Skill 已写入 ~/.copilot/skills/（8→1 收敛）
     expect(fs.existsSync(path.join(copilotHome, 'skills', 'zhifangsi', 'SKILL.md'))).toBe(true)
-    expect(fs.existsSync(path.join(copilotHome, 'skills', 'zhifangsi-map', 'SKILL.md'))).toBe(true)
-    expect(fs.existsSync(path.join(copilotHome, 'skills', 'zhifangsi-update', 'SKILL.md'))).toBe(true)
+    expect(fs.existsSync(path.join(copilotHome, 'skills', 'zhifangsi-map', 'SKILL.md'))).toBe(false)
+    expect(fs.existsSync(path.join(copilotHome, 'skills', 'zhifangsi-update', 'SKILL.md'))).toBe(false)
 
     // 验证全局 Custom Instructions
     const instructionsPath = path.join(copilotHome, 'instructions', 'zhifangsi.instructions.md')
@@ -560,7 +561,7 @@ describe('zhifangsi update & multi-host install manifest', () => {
 
     const manifest = loadInstallManifest(fakeHome)
     expect(manifest.runtimes.copilot?.legacyProfileEnabled).toBe(true)
-    expect(manifest.runtimes.copilot?.skills).toContain('zhifangsi-init')
+    expect(manifest.runtimes.copilot?.skills).toEqual(['zhifangsi'])
 
     // 3. 卸载 --copilot，验证清理干净且保留 existing-tool
     runInstaller(['--uninstall', '--copilot'], {
@@ -604,7 +605,7 @@ describe('zhifangsi update & multi-host install manifest', () => {
     expect(wsRes.installedWorkspaces[0].runtime).toBe('vscode')
     expect(fs.existsSync(path.join(wsProject, '.vscode', 'mcp.json'))).toBe(true)
     expect(fs.existsSync(path.join(wsProject, '.github', 'skills', 'zhifangsi', 'SKILL.md'))).toBe(true)
-    expect(fs.existsSync(path.join(wsProject, '.github', 'skills', 'zhifangsi-check', 'SKILL.md'))).toBe(true)
+    expect(fs.existsSync(path.join(wsProject, '.github', 'skills', 'zhifangsi-check', 'SKILL.md'))).toBe(false)
     expect(fs.existsSync(path.join(wsProject, '.github', 'instructions', 'zhifangsi.instructions.md'))).toBe(true)
 
     // 卸载工作区模式，保留用户自定义 skill

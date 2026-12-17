@@ -280,7 +280,7 @@ describe('Invariants Static Verification Engine', () => {
 
 describe('MCP Server Integration - zhifangsi_check_invariants', () => {
   it('exposes zhifangsi_check_invariants tool and handles execution', async () => {
-    const server = createZhifangsiMcpServer()
+    const server = createZhifangsiMcpServer(undefined, { role: 'all' })
     expect(server).toBeDefined()
 
     // Query tools list via request handler

@@ -22,26 +22,32 @@ import { checkInvariants } from '../src/invariants/checker'
 import type { InvariantDefinition } from '../src/invariants/types'
 
 describe('Zhifangsi MCP Server & Tools', () => {
-  it('creates server with all 11 registered tools', async () => {
-    const server = createZhifangsiMcpServer()
-    expect(server).toBeDefined()
+  it('creates server with 8 core tools in all mode and 3 meta tools in default gateway mode', async () => {
+    const gatewayServer = createZhifangsiMcpServer()
+    expect(gatewayServer).toBeDefined()
+    const gwList = (gatewayServer as any)._requestHandlers.get('tools/list')
+    const gwTools = (await gwList({ method: 'tools/list', params: {} }, {})).tools
+    expect(gwTools.map((t: any) => t.name).sort()).toEqual([
+      'zhifangsi_capabilities',
+      'zhifangsi_chain',
+      'zhifangsi_invoke',
+    ])
 
-    const listHandler = (server as any)._requestHandlers.get('tools/list')
+    const allServer = createZhifangsiMcpServer(new LLMWikiBridge(), { role: 'all' })
+    const listHandler = (allServer as any)._requestHandlers.get('tools/list')
     const toolsResult = await listHandler({ method: 'tools/list', params: {} }, {})
     const toolNames = toolsResult.tools.map((t: any) => t.name)
 
+    expect(toolNames).toHaveLength(8)
     expect(toolNames).toEqual(
       expect.arrayContaining([
         'zhifangsi_init',
         'zhifangsi_map',
         'zhifangsi_module_info',
-        'zhifangsi_workflow_trace',
         'zhifangsi_search',
-        'zhifangsi_bridge_status',
         'zhifangsi_check_invariants',
         'zhifangsi_skeleton',
         'zhifangsi_impact',
-        'zhifangsi_bootstrap',
         'zhifangsi_repos',
       ])
     )
@@ -189,45 +195,18 @@ describe('Zhifangsi MCP Server & Tools', () => {
     }
   })
 
-  it('partitions MCP tools by --role (router / worker / readonly) and emits structuredContent', async () => {
-    expect(parseMcpRoleFromArgv(['--role', 'router'])).toBe('router')
-    expect(parseMcpRoleFromArgv(['--role=worker'])).toBe('worker')
-    expect(parseMcpRoleFromArgv([], { ZHIFANGSI_MCP_ROLE: 'readonly' })).toBe('readonly')
-    expect(parseMcpRoleFromArgv([])).toBe('all')
+  it('normalizes MCP roles to gateway (default) or all and supports merged tool options', async () => {
+    expect(parseMcpRoleFromArgv([])).toBe('gateway')
+    expect(parseMcpRoleFromArgv(['--lean'])).toBe('gateway')
+    expect(parseMcpRoleFromArgv(['--role', 'router'])).toBe('gateway')
+    expect(parseMcpRoleFromArgv(['--role=worker'])).toBe('gateway')
+    expect(parseMcpRoleFromArgv([], { ZHIFANGSI_MCP_ROLE: 'all' })).toBe('all')
+    expect(parseMcpRoleFromArgv(['--role', 'all'])).toBe('all')
 
-    const routerServer = createZhifangsiMcpServer(new LLMWikiBridge({ baseUrl: 'http://127.0.0.1:99999' }), {
-      role: 'router',
+    const allServer = createZhifangsiMcpServer(new LLMWikiBridge({ baseUrl: 'http://127.0.0.1:99999' }), {
+      role: 'all',
     })
-    const listHandler = (routerServer as any)._requestHandlers.get('tools/list')
-    const callHandler = (routerServer as any)._requestHandlers.get('tools/call')
-
-    const routerTools = (await listHandler({ method: 'tools/list', params: {} }, {})).tools
-    const routerNames = routerTools.map((t: any) => t.name)
-    expect(routerNames).toEqual(
-      expect.arrayContaining(['zhifangsi_repos', 'zhifangsi_impact', 'zhifangsi_search', 'zhifangsi_map'])
-    )
-    expect(routerNames).not.toContain('zhifangsi_init')
-    expect(routerNames).not.toContain('zhifangsi_bootstrap')
-    expect(routerNames).not.toContain('zhifangsi_skeleton')
-
-    const mapTool = routerTools.find((t: any) => t.name === 'zhifangsi_map')
-    expect(mapTool.inputSchema.properties.output_file).toBeUndefined()
-
-    // Calling disallowed tool returns isError + structuredContent
-    const denied = await callHandler(
-      { method: 'tools/call', params: { name: 'zhifangsi_init', arguments: {} } },
-      {}
-    )
-    expect(denied.isError).toBe(true)
-    expect(denied.structuredContent?.error).toBe('tool_not_allowed_for_role')
-
-    // Calling zhifangsi_map with output_file in router role is blocked
-    const deniedWrite = await callHandler(
-      { method: 'tools/call', params: { name: 'zhifangsi_map', arguments: { output_file: 'SHOULD_NOT_WRITE.md' } } },
-      {}
-    )
-    expect(deniedWrite.isError).toBe(true)
-    expect(deniedWrite.structuredContent?.error).toBe('write_not_allowed_for_role')
+    const callHandler = (allServer as any)._requestHandlers.get('tools/call')
 
     // Structured content emitted on impact & check_invariants
     const impactResp = await callHandler(
@@ -237,15 +216,109 @@ describe('Zhifangsi MCP Server & Tools', () => {
     expect(impactResp.structuredContent?.targetFiles).toContain('src/ast/types.ts')
     expect(Array.isArray(impactResp.structuredContent?.touchedTopHubs)).toBe(true)
 
-    const workerServer = createZhifangsiMcpServer(new LLMWikiBridge({ baseUrl: 'http://127.0.0.1:99999' }), {
-      role: 'worker',
-    })
-    const workerCall = (workerServer as any)._requestHandlers.get('tools/call')
-    const checkResp = await workerCall(
+    const checkResp = await callHandler(
       { method: 'tools/call', params: { name: 'zhifangsi_check_invariants', arguments: {} } },
       {}
     )
     expect(typeof checkResp.structuredContent?.passed).toBe('boolean')
     expect(Array.isArray(checkResp.structuredContent?.circularDependencies)).toBe(true)
+
+    // Merged workflow_name inside zhifangsi_module_info
+    const wfResp = await callHandler(
+      { method: 'tools/call', params: { name: 'zhifangsi_module_info', arguments: { workflow_name: 'non-existent-flow' } } },
+      {}
+    )
+    expect(wfResp.structuredContent?.found).toBe(false)
+
+    // Merged include_bridge inside zhifangsi_map
+    const mapResp = await callHandler(
+      { method: 'tools/call', params: { name: 'zhifangsi_map', arguments: { include_bridge: true } } },
+      {}
+    )
+    expect(mapResp.structuredContent?.bridgeOnline).toBe(false)
+    expect(Array.isArray(mapResp.structuredContent?.bridgeProjects)).toBe(true)
+  })
+
+  it('gateway role keeps only 3 meta tools and delegates via invoke/chain', async () => {
+    expect(parseMcpRoleFromArgv(['--lean'])).toBe('gateway')
+    expect(parseMcpRoleFromArgv(['--role', 'gateway'])).toBe('gateway')
+
+    const server = createZhifangsiMcpServer(new LLMWikiBridge({ baseUrl: 'http://127.0.0.1:99999' }), {
+      role: 'gateway',
+    })
+    const listHandler = (server as any)._requestHandlers.get('tools/list')
+    const callHandler = (server as any)._requestHandlers.get('tools/call')
+
+    const gatewayTools = (await listHandler({ method: 'tools/list', params: {} }, {})).tools
+    expect(gatewayTools.map((t: any) => t.name).sort()).toEqual([
+      'zhifangsi_capabilities',
+      'zhifangsi_chain',
+      'zhifangsi_invoke',
+    ])
+
+    // 常驻上下文体积必须显著小于直连模式
+    const allServer = createZhifangsiMcpServer(new LLMWikiBridge({ baseUrl: 'http://127.0.0.1:99999' }), {
+      role: 'all',
+    })
+    const allTools = (await (allServer as any)._requestHandlers.get('tools/list')(
+      { method: 'tools/list', params: {} },
+      {}
+    )).tools
+    const gatewayChars = JSON.stringify(gatewayTools).length
+    const allChars = JSON.stringify(allTools).length
+    expect(gatewayChars).toBeLessThan(allChars * 0.45)
+
+    // capabilities 返回全部 8 个可派发工具
+    const caps = await callHandler(
+      { method: 'tools/call', params: { name: 'zhifangsi_capabilities', arguments: {} } },
+      {}
+    )
+    expect(caps.structuredContent?.tools).toHaveLength(8)
+
+    // invoke 派发到底层工具
+    const invoked = await callHandler(
+      {
+        method: 'tools/call',
+        params: {
+          name: 'zhifangsi_invoke',
+          arguments: { tool: 'zhifangsi_impact', args: { files: ['src/mcp/tools.ts'] } },
+        },
+      },
+      {}
+    )
+    expect(invoked.isError).toBeFalsy()
+    expect(invoked.structuredContent?.dispatchedTool).toBe('zhifangsi_impact')
+    expect(invoked.structuredContent?.targetFiles).toContain('src/mcp/tools.ts')
+
+    // chain 顺序执行多步
+    const chained = await callHandler(
+      {
+        method: 'tools/call',
+        params: {
+          name: 'zhifangsi_chain',
+          arguments: {
+            steps: [
+              { tool: 'zhifangsi_impact', args: { files: ['src/ast/types.ts'] } },
+              { tool: 'zhifangsi_skeleton', args: { target: 'src/ast/types.ts' } },
+            ],
+          },
+        },
+      },
+      {}
+    )
+    expect(chained.structuredContent?.steps?.map((s: any) => s.ok)).toEqual([true, true])
+
+    // 未知工具与裸底层工具名都被拦截
+    const unknown = await callHandler(
+      { method: 'tools/call', params: { name: 'zhifangsi_invoke', arguments: { tool: 'nope' } } },
+      {}
+    )
+    expect(unknown.structuredContent?.error).toBe('unknown_tool')
+
+    const rawTool = await callHandler(
+      { method: 'tools/call', params: { name: 'zhifangsi_map', arguments: {} } },
+      {}
+    )
+    expect(rawTool.structuredContent?.error).toBe('gateway_meta_only')
   })
 })

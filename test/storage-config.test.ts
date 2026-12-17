@@ -9,9 +9,11 @@ import {
   loadGlobalConfig,
   setRepoOverride,
   unsetRepoOverride,
+} from '../src/config/storage.js'
+import {
   loadRepoRegistry,
   searchRepoRegistry,
-} from '../src/config/storage.js'
+} from '../src/config/registry.js'
 import { initWikiProject, bootstrapWikiModules } from '../src/init/scaffold.js'
 import { buildWorkspaceGraph, formatZhifangsiMap, searchLocalWorkspace, analyzeChangeImpact } from '../src/mcp/helpers.js'
 import { loadInvariantsFromWorkspace, checkInvariants } from '../src/invariants/checker.js'
@@ -188,8 +190,8 @@ title: 支付回调清结算流水线
     expect(matched[0].wikiDir).toBe(resolvedA.wikiDir)
     expect(matched[0].modules).toEqual(expect.arrayContaining(['core', 'ui']))
 
-    // Verify MCP zhifangsi_repos tool + zhifangsi_module_info + zhifangsi_workflow_trace against centralized vault
-    const server = createZhifangsiMcpServer()
+    // Verify MCP zhifangsi_repos tool + zhifangsi_module_info against centralized vault
+    const server = createZhifangsiMcpServer(undefined, { role: 'all' })
     const callHandler = (server as any)._requestHandlers.get('tools/call')
 
     const reposResp = await callHandler(

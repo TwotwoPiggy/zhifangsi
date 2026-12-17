@@ -45,15 +45,87 @@ export function loadTsConfigAliases(rootDir: string): Record<string, string> {
   return aliases
 }
 
+const NON_PROD_DIR_SEGMENTS = new Set([
+  'test',
+  'tests',
+  '__tests__',
+  '__mocks__',
+  'spec',
+  'specs',
+  'examples',
+  'example',
+  'demo',
+  'demos',
+  'benchmark',
+  'benchmarks',
+  'fixtures',
+  'fixture',
+  'mocks',
+  'stubs',
+])
+
+const NON_PROD_FILE_RE = /(?:\.(?:test|spec)|_(?:test|spec))\.[^.]+$/i
+
+export interface WorkspaceScopeOptions {
+  scope?: string
+  includeTests?: boolean
+}
+
+export function normalizeScopePrefix(scope?: string): string {
+  if (!scope) return ''
+  return String(scope)
+    .replace(/\\/g, '/')
+    .replace(/^\.\/+/, '')
+    .replace(/^\/+|\/+$/g, '')
+    .trim()
+}
+
+export function matchesScopePath(relPath: string, scope?: string): boolean {
+  const normScope = normalizeScopePrefix(scope)
+  if (!normScope) return true
+  const normPath = relPath.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^\/+/, '')
+  return normPath === normScope || normPath.startsWith(`${normScope}/`)
+}
+
+export function isNonProdNoisePath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, '/').toLowerCase()
+  const segments = norm.split('/').filter(Boolean)
+  if (segments.some((seg) => NON_PROD_DIR_SEGMENTS.has(seg))) {
+    return true
+  }
+  const baseName = segments[segments.length - 1] || ''
+  return NON_PROD_FILE_RE.test(baseName)
+}
+
 /**
  * Recursively scans directory for code files and builds an AST DependencyGraph
  */
-export function buildWorkspaceGraph(rootDir: string): DependencyGraph {
+export function buildWorkspaceGraph(
+  rootDir: string,
+  options: { scope?: string } = {}
+): DependencyGraph {
   const fileInfos: FileAstInfo[] = []
   const aliasMap = loadTsConfigAliases(rootDir)
+  const normScope = normalizeScopePrefix(options.scope)
+  const startDir = normScope ? path.resolve(rootDir, normScope) : rootDir
 
   function walk(currentDir: string) {
     if (!fs.existsSync(currentDir)) return
+    const stat = fs.statSync(currentDir)
+    if (stat.isFile()) {
+      const relPath = path.relative(rootDir, currentDir).replace(/\\/g, '/')
+      if (shouldIgnorePath(relPath)) return
+      const ext = path.extname(currentDir).toLowerCase()
+      if (['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rs', '.go', '.java', '.cs'].includes(ext)) {
+        try {
+          const content = fs.readFileSync(currentDir, 'utf-8')
+          fileInfos.push(parseSourceFileAst(relPath, content))
+        } catch {
+          // ignore unreadable files
+        }
+      }
+      return
+    }
     const entries = fs.readdirSync(currentDir, { withFileTypes: true })
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name)
@@ -78,7 +150,7 @@ export function buildWorkspaceGraph(rootDir: string): DependencyGraph {
     }
   }
 
-  walk(rootDir)
+  walk(startDir)
   return new DependencyGraph(fileInfos, aliasMap)
 }
 
@@ -89,10 +161,12 @@ export function formatZhifangsiMap(
   rootDir: string,
   graph: DependencyGraph,
   bridgeOnline: boolean,
-  storageOptions: StorageResolveOptions = {}
+  storageOptions: StorageResolveOptions & WorkspaceScopeOptions = {}
 ): string {
   const analysis = graph.analyze()
   const storage = resolveStoragePaths(rootDir, storageOptions)
+  const normScope = normalizeScopePrefix(storageOptions.scope)
+  const includeTests = Boolean(storageOptions.includeTests)
   const lines: string[] = []
 
   const storageLabel =
@@ -101,17 +175,28 @@ export function formatZhifangsiMap(
       : `${storage.mode === 'centralized' ? '集中外置' : '自定义外置'} (\`${storage.wikiDir}\`)`
 
   lines.push('# 职方司 (Zhifangsi) - 代码库战略舆图')
+  const scopeSegment = normScope ? ` | 作用域: \`${normScope}\`` : ''
   lines.push(
-    `> 根目录: \`${storage.repoRoot}\` | 知识库: ${storageLabel} | 节点数: ${analysis.nodeCount} | 依赖边数: ${analysis.edgeCount} | LLM Wiki 桥接: ${bridgeOnline ? '已连接 (127.0.0.1:19828)' : '独立离线模式'}\n`
+    `> 根目录: \`${storage.repoRoot}\`${scopeSegment} | 知识库: ${storageLabel} | 节点数: ${analysis.nodeCount} | 依赖边数: ${analysis.edgeCount} | LLM Wiki 桥接: ${bridgeOnline ? '已连接 (127.0.0.1:19828)' : '独立离线模式'}\n`
   )
 
   lines.push('## 1. 核心枢纽关隘 (Top Architectural Hubs by PageRank)')
-  const topHubs = analysis.hubs.slice(0, 8)
+  const prodHubs = includeTests
+    ? analysis.hubs
+    : analysis.hubs.filter((h) => !isNonProdNoisePath(h.filePath))
+  const filteredNoiseCount = includeTests ? 0 : analysis.hubs.length - prodHubs.length
+  const effectiveHubs = prodHubs.length > 0 ? prodHubs : analysis.hubs
+  const topHubs = effectiveHubs.slice(0, 8)
   if (topHubs.length === 0) {
     lines.push('*未检测到高耦合核心文件*')
   } else {
     for (const hub of topHubs) {
       lines.push(`- **\`${hub.filePath}\`** (PageRank: ${(hub.score * 100).toFixed(2)}%, 入度: ${hub.inDegree}, 出度: ${hub.outDegree})`)
+    }
+    if (filteredNoiseCount > 0 && prodHubs.length > 0) {
+      lines.push(
+        `> 已自动降权 ${filteredNoiseCount} 个测试/示例/基准节点以聚焦生产核心（如需全部节点请传 \`--include-tests\` / \`include_tests: true\`）`
+      )
     }
   }
 
@@ -176,9 +261,11 @@ export function searchLocalWorkspace(
   rootDir: string,
   query: string,
   graph: DependencyGraph,
-  storageOptions: StorageResolveOptions = {}
+  storageOptions: StorageResolveOptions & WorkspaceScopeOptions = {}
 ): LocalSearchHit[] {
   const hits: LocalSearchHit[] = []
+  const normScope = normalizeScopePrefix(storageOptions.scope)
+  const includeTests = Boolean(storageOptions.includeTests)
   const terms = query
     .toLowerCase()
     .split(/[\s,.;/|]+/)
@@ -205,24 +292,37 @@ export function searchLocalWorkspace(
             storage.mode === 'local'
               ? path.relative(storage.repoRoot, fullPath).replace(/\\/g, '/')
               : `wiki/${path.relative(wikiDir, fullPath).replace(/\\/g, '/')}`
+          if (normScope) {
+            const declaredPath = typeof data.path === 'string' ? data.path : ''
+            const inWikiScope =
+              (declaredPath && matchesScopePath(declaredPath, normScope)) ||
+              matchesScopePath(relPath, normScope) ||
+              relPath.toLowerCase().includes(normScope.toLowerCase())
+            if (!inWikiScope) continue
+          }
           const title = String(data.title || entry.name.replace(/\.md$/, ''))
+          const abstractText = String(data.abstract || data.summary || data.description || '').trim()
           const lowerTitle = title.toLowerCase()
+          const lowerAbstract = abstractText.toLowerCase()
           const lowerBody = body.toLowerCase()
           const lowerPath = relPath.toLowerCase()
 
           let score = 0
           for (const term of terms) {
             if (lowerTitle.includes(term)) score += 10
+            if (lowerAbstract && lowerAbstract.includes(term)) score += 8
             if (lowerPath.includes(term)) score += 6
             if (lowerBody.includes(term)) score += 3
           }
 
           if (score > 0) {
             const firstMatchLine =
+              abstractText ||
               body
                 .split(/\r?\n/)
                 .find((l) => terms.some((t) => l.toLowerCase().includes(t)))
-                ?.trim() || body.slice(0, 120).replace(/\r?\n/g, ' ')
+                ?.trim() ||
+              body.slice(0, 120).replace(/\r?\n/g, ' ')
             hits.push({
               kind: 'wiki',
               title: `[Wiki] ${title}`,
@@ -241,6 +341,7 @@ export function searchLocalWorkspace(
 
   // 2. Search AST files and exported symbols
   for (const fileInfo of graph.getAllFiles()) {
+    if (normScope && !matchesScopePath(fileInfo.filePath, normScope)) continue
     const lowerFile = fileInfo.filePath.toLowerCase()
     let fileScore = 0
     for (const term of terms) {
@@ -263,11 +364,15 @@ export function searchLocalWorkspace(
     }
 
     if (fileScore > 0) {
+      const adjustedScore =
+        !includeTests && isNonProdNoisePath(fileInfo.filePath)
+          ? Math.max(1, Math.round(fileScore * 0.5))
+          : fileScore
       hits.push({
         kind: matchedSymbols.length > 0 ? 'symbol' : 'file',
         title: `[源码] ${fileInfo.filePath}`,
         path: fileInfo.filePath,
-        score: fileScore,
+        score: adjustedScore,
         snippet:
           matchedSymbols.length > 0
             ? `导出契约: ${matchedSymbols.slice(0, 4).join(' | ')}`
